@@ -6,9 +6,62 @@ const LLM_MODEL = "glm-5.3-flash";
 
 const LLM_TIMEOUT_MS = 20_000;
 const MAX_ROUNDS = 8;
+const MAX_TOOL_CALLS_PER_ROUND = 3;
+const MAX_TOKENS = 800;
 
-const FALLBACK_REPLY = "Just go Berseh Food Centre lah.";
-const FOOD_WORDS = /\b(eat|lunch|food|makan|hungry|restaurant|hawker)\b/i;
+const CONFIG_ERROR_REPLY =
+  "Uncle cannot search now, the place search is not set up (missing GOOGLE_PLACES_API_KEY). Tell the owner to fix lah.";
+const TOO_MANY_ROUNDS_REPLY =
+  "Uncle tried too many times already. Ask something simpler.";
+
+/** Returns a config-error reply if Uncle cannot search, else null. */
+export function configErrorReply(env) {
+  return env?.GOOGLE_PLACES_API_KEY ? null : CONFIG_ERROR_REPLY;
+}
+
+/** Parse tool-call arguments; always returns a plain object. */
+export function parseArgs(raw) {
+  try {
+    const parsed = JSON.parse(raw || "{}");
+    return parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)
+      ? parsed
+      : {};
+  } catch {
+    return {};
+  }
+}
+
+/** Pull the assistant message out of a chat-completions response or throw. */
+export function extractAssistantMessage(data) {
+  const message = data?.choices?.[0]?.message;
+  if (!message || typeof message !== "object") {
+    throw new Error("LLM response had no choices[0].message");
+  }
+  return message;
+}
+
+/**
+ * Cap tool calls per round. Dropped calls are removed from the assistant
+ * message itself so every remaining tool_call gets a matching tool reply.
+ */
+export function limitToolCalls(assistant, max = MAX_TOOL_CALLS_PER_ROUND) {
+  const calls = assistant.tool_calls ?? [];
+  if (calls.length <= max) return assistant;
+  return { ...assistant, tool_calls: calls.slice(0, max) };
+}
+
+/** Tool message content: a string result as-is, an error as {error}. */
+export function toolContent(result, err) {
+  if (err) return JSON.stringify({ error: String(err?.message ?? err) });
+  return typeof result === "string" ? result : JSON.stringify(result ?? null);
+}
+
+/** Reply to use after the round cap, given the (tool-less) final message. */
+export function capReply(finalMessage) {
+  const text =
+    typeof finalMessage?.content === "string" ? finalMessage.content.trim() : "";
+  return text || TOO_MANY_ROUNDS_REPLY;
+}
 
 /**
  * Run the agentic loop for one user turn and return Uncle's reply.
@@ -16,10 +69,9 @@ const FOOD_WORDS = /\b(eat|lunch|food|makan|hungry|restaurant|hawker)\b/i;
  * history is the prior conversation as OpenAI-style {role, content} messages.
  */
 export async function runLoop(history, message, env) {
-  // If the Places key is missing, Uncle cannot search, so give a safe answer.
-  if (!env.GOOGLE_PLACES_API_KEY || FOOD_WORDS.test(message)) {
-    return FALLBACK_REPLY;
-  }
+  // Without the Places key Uncle cannot search, so say so clearly.
+  const configError = configErrorReply(env);
+  if (configError) return configError;
 
   const messages = [
     { role: "system", content: buildSystemPrompt() },
@@ -31,9 +83,10 @@ export async function runLoop(history, message, env) {
   // so the OpenCode Go endpoint can route and cache consistently.
   const sessionId = crypto.randomUUID();
 
-  let round = 0;
-  while (round < MAX_ROUNDS) {
-    const assistant = await callModel(messages, env, sessionId);
+  for (let round = 0; round < MAX_ROUNDS; round++) {
+    const assistant = limitToolCalls(
+      await callModel(messages, env, sessionId),
+    );
     messages.push(assistant);
 
     const toolCalls = assistant.tool_calls ?? [];
@@ -42,21 +95,30 @@ export async function runLoop(history, message, env) {
     }
 
     for (const call of toolCalls) {
-      const args = parseArgs(call.function.arguments);
-      console.log(`round ${round}: ${call.function.name}`, args);
-      const result = await executeTool(call.function.name, args, env);
-      messages.push({
-        role: "tool",
-        tool_call_id: call.id,
-        content: result,
-      });
+      let content;
+      try {
+        const args = parseArgs(call.function.arguments);
+        console.log(`round ${round}: ${call.function.name}`, args);
+        content = toolContent(await executeTool(call.function.name, args, env));
+      } catch (err) {
+        console.log(`round ${round}: ${call.function?.name} failed`, err);
+        content = toolContent(null, err);
+      }
+      messages.push({ role: "tool", tool_call_id: call.id, content });
     }
   }
 
-  return "Uncle tried too many times already. Ask something simpler.";
+  // Cap hit: ask once more with tools off so the last round's tool results
+  // still produce an answer instead of being thrown away.
+  try {
+    return capReply(await callModel(messages, env, sessionId, false));
+  } catch (err) {
+    console.log("final summary call failed", err);
+    return TOO_MANY_ROUNDS_REPLY;
+  }
 }
 
-async function callModel(messages, env, sessionId) {
+async function callModel(messages, env, sessionId, withTools = true) {
   const res = await fetch(LLM_BASE_URL, {
     method: "POST",
     headers: {
@@ -67,7 +129,8 @@ async function callModel(messages, env, sessionId) {
     body: JSON.stringify({
       model: LLM_MODEL,
       messages,
-      tools: toolDefinitions,
+      max_tokens: MAX_TOKENS,
+      ...(withTools ? { tools: toolDefinitions } : {}),
     }),
     signal: AbortSignal.timeout(LLM_TIMEOUT_MS),
   });
@@ -76,14 +139,5 @@ async function callModel(messages, env, sessionId) {
     throw new Error(`LLM returned ${res.status}: ${await res.text()}`);
   }
 
-  const data = await res.json();
-  return data.choices[0].message;
-}
-
-function parseArgs(raw) {
-  try {
-    return JSON.parse(raw || "{}");
-  } catch {
-    return {};
-  }
+  return extractAssistantMessage(await res.json());
 }
