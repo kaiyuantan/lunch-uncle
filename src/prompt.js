@@ -17,10 +17,30 @@ How you work:
 - Keep replies under 120 words.`;
 
 /**
- * Build the system prompt for one request.
+ * Format a Date as Singapore time, e.g. "Thursday 3 Dec 2026, 10:38 SGT (UTC+8)". Pure.
  */
-export function buildSystemPrompt() {
-  const requestId = crypto.randomUUID();
-  const now = new Date().toISOString();
-  return `Request ${requestId} at ${now}. ${PERSONA}`;
+export function formatSingaporeTime(date) {
+  const parts = Object.fromEntries(
+    new Intl.DateTimeFormat("en-GB", {
+      timeZone: "Asia/Singapore",
+      weekday: "long",
+      day: "numeric",
+      month: "short",
+      year: "numeric",
+      hour: "2-digit",
+      minute: "2-digit",
+      hourCycle: "h23",
+    })
+      .formatToParts(date)
+      .map((p) => [p.type, p.value]),
+  );
+  return `${parts.weekday} ${parts.day} ${parts.month} ${parts.year}, ${parts.hour}:${parts.minute} SGT (UTC+8)`;
+}
+
+/**
+ * Build the system prompt. The stable persona comes first so the prefix
+ * stays cacheable; the changing time goes last.
+ */
+export function buildSystemPrompt(now = new Date()) {
+  return `${PERSONA}\n\nCurrent time in Singapore: ${formatSingaporeTime(now)}.`;
 }
