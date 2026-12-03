@@ -1,5 +1,6 @@
 import ui from "./ui.html";
 import { runLoop } from "./loop.js";
+import { validateChatInput } from "./validate.js";
 
 export default {
   async fetch(request, env) {
@@ -27,13 +28,13 @@ async function handleChat(request, env) {
     return json({ error: "Body must be JSON" }, 400);
   }
 
-  const { history = [], message } = body;
-  if (typeof message !== "string" || message.trim() === "") {
-    return json({ error: "message is required" }, 400);
+  const input = validateChatInput(body);
+  if (!input.ok) {
+    return json({ error: input.error }, 400);
   }
 
   try {
-    const reply = await runLoop(history, message, env);
+    const reply = await runLoop(input.history, input.message, env);
     return json({ reply });
   } catch (err) {
     console.error("chat failed:", err);
