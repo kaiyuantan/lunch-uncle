@@ -12,6 +12,7 @@ export const CT_HUB_2 = { latitude: 1.3115, longitude: 103.8615 };
 const SEARCH_RADIUS_METRES = 800;
 const MAX_PLACES = 10;
 const FORECAST_AREA = "Kallang";
+const FETCH_TIMEOUT_MS = 8000;
 
 const PLACES_URL = "https://places.googleapis.com/v1/places:searchText";
 const FORECAST_URL =
@@ -28,7 +29,7 @@ export const toolDefinitions = [
     function: {
       name: "find_lunch_places",
       description:
-        "Search for places to eat near CT Hub 2. Returns name, rating, distance and whether it is open now.",
+        "Search for places to eat near CT Hub 2. Returns name, rating, distance_m (metres from CT Hub 2, null if unknown) and open_now (true, false, or null if unknown).",
       parameters: {
         type: "object",
         properties: {
@@ -99,18 +100,23 @@ export async function executeTool(name, args, env) {
 // find_lunch_places
 // ---------------------------------------------------------------------------
 
-async function findLunchPlaces({ query, open_now = false }, env) {
-  const centre = { latitude: 1.3236, longitude: 103.9273 };
-
-  const body = {
+/**
+ * Pure: build the Places searchText request body, centred on CT Hub 2.
+ */
+export function buildPlacesRequest(query, openNow = false) {
+  return {
     textQuery: query,
     includedType: "restaurant",
-    openNow: open_now,
+    openNow: Boolean(openNow),
     pageSize: MAX_PLACES,
     locationBias: {
-      circle: { center: centre, radius: SEARCH_RADIUS_METRES },
+      circle: { center: CT_HUB_2, radius: SEARCH_RADIUS_METRES },
     },
   };
+}
+
+async function findLunchPlaces({ query, open_now = false }, env) {
+  const body = buildPlacesRequest(query, open_now);
 
   const res = await fetch(PLACES_URL, {
     method: "POST",
@@ -121,6 +127,7 @@ async function findLunchPlaces({ query, open_now = false }, env) {
         "places.id,places.displayName,places.location,places.rating,places.currentOpeningHours",
     },
     body: JSON.stringify(body),
+    signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
   });
 
   if (!res.ok) {
@@ -128,18 +135,26 @@ async function findLunchPlaces({ query, open_now = false }, env) {
   }
 
   const data = await res.json();
-  return { places: formatPlaces(data.places ?? [], centre) };
+  return { places: formatPlaces(data.places ?? [], CT_HUB_2) };
 }
 
 /**
  * Shape Places API results into the fields Uncle needs.
  */
 export function formatPlaces(places, origin) {
-  return places.map(({ displayName, rating, location }) => ({
-    name: displayName?.text ?? "Unnamed",
-    rating: rating ?? null,
-    distance_m: Math.round(haversineMetres(origin, location)),
-  }));
+  return places.map(
+    ({ displayName, rating, location, currentOpeningHours }) => ({
+      name: displayName?.text ?? "Unnamed",
+      rating: rating ?? null,
+      distance_m: location
+        ? Math.round(haversineMetres(origin, location))
+        : null,
+      open_now:
+        typeof currentOpeningHours?.openNow === "boolean"
+          ? currentOpeningHours.openNow
+          : null,
+    }),
+  );
 }
 
 /**
@@ -163,7 +178,9 @@ export function haversineMetres(a, b) {
 // ---------------------------------------------------------------------------
 
 async function getRainForecast() {
-  const res = await fetch(FORECAST_URL);
+  const res = await fetch(FORECAST_URL, {
+    signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+  });
   if (!res.ok) {
     return { error: `Forecast API returned ${res.status}` };
   }
@@ -178,7 +195,7 @@ export function formatForecast(payload, area) {
   if (!item) {
     return { error: "No forecast available" };
   }
-  const entry = item.forecasts.find((f) => f.area === area);
+  const entry = (item.forecasts ?? []).find((f) => f.area === area);
   return {
     area,
     forecast: entry?.forecast ?? "Unknown",
@@ -192,7 +209,9 @@ export function formatForecast(payload, area) {
 
 async function getBusArrivals({ stop_code }) {
   const url = `${BUS_URL}?id=${encodeURIComponent(stop_code)}`;
-  const res = await fetch(url);
+  const res = await fetch(url, {
+    signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+  });
   if (!res.ok) {
     return { error: `Bus API returned ${res.status}` };
   }
